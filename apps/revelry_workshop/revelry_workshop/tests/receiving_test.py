@@ -5,11 +5,15 @@ Never run this on the live site: it creates test suppliers, items, POs and recei
 import frappe
 from frappe.utils import add_days, nowdate
 
-from revelry_workshop.receiving import draft_receipt
+from revelry_workshop.receiving import draft_invoice, draft_receipt
 
 
 def _item(code, sup_part, sup):
-	if not frappe.db.exists("Item", code):
+	if frappe.db.exists("Item", code):
+		doc = frappe.get_doc("Item", code)
+		doc.append("supplier_items", {"supplier": sup, "supplier_part_no": sup_part})
+		doc.save()
+	else:
 		frappe.get_doc({"doctype": "Item", "item_code": code, "item_name": code, "item_group": "Products",
 			"stock_uom": "Nos", "is_stock_item": 1, "is_purchase_item": 1,
 			"supplier_items": [{"supplier": sup, "supplier_part_no": sup_part}]}).insert()
@@ -28,7 +32,7 @@ def run():
 	company = frappe.db.get_value("Company", {}, "name")
 	abbr = frappe.db.get_value("Company", company, "abbr")
 	wh = f"Stores - {abbr}"
-	sup = "RCV Test Supplier"
+	sup = "RCV Test Supplier " + frappe.generate_hash(length=6)  # fresh each run: leftovers would be matched
 	if not frappe.db.exists("Supplier", sup):
 		frappe.get_doc({"doctype": "Supplier", "supplier_name": sup, "supplier_group": "All Supplier Groups"}).insert(set_name=sup)
 	_item("RCV-PAD", "SP-100", sup)
@@ -64,4 +68,17 @@ def run():
 	print("GL on submit:", gl)
 	po_old = frappe.get_doc("Purchase Order", old)
 	print("old PO", po_old.status, po_old.per_received)
-	print("RECEIVING OK", pr.name, r)
+
+	# Bill: one line billed at a higher rate; check totals and the GRNI clearing on submit.
+	inv = draft_invoice(sup, "INV-777", lines=[{"part_no": "SP-100", "qty": 4, "rate": 42}], invoice_total=358.6)
+	ir = inv["report"]
+	pi = frappe.get_doc("Purchase Invoice", inv["purchase_invoice"])
+	assert pi.docstatus == 0 and pi.bill_no == "INV-777"
+	assert len(ir["rate_changes"]) == 2, ir
+	assert ir["total_difference"] == round(358.6 - pi.grand_total, 2), ir
+	print("PI totals", pi.net_total, pi.total_taxes_and_charges, pi.grand_total, ir)
+	assert draft_invoice(sup, "INV-777")["report"]["duplicate"]
+	pi.submit()
+	gl = frappe.get_all("GL Entry", filters={"voucher_no": pi.name, "is_cancelled": 0}, fields=["account", "debit", "credit"])
+	print("GL on bill submit:", gl)
+	print("RECEIVING OK", pr.name, pi.name)

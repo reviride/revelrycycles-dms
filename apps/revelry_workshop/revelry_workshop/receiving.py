@@ -153,3 +153,74 @@ def draft_receipt(supplier, lines, supplier_ref=None, posting_date=None):
 	pr.run_method("calculate_taxes_and_totals")
 	pr.insert()
 	return {"purchase_receipt": pr.name, "report": report}
+
+
+# ---------------------------------------------------------------- supplier invoice (bill)
+@frappe.whitelist()
+def draft_invoice(supplier, bill_no, bill_date=None, purchase_receipts=None, lines=None, invoice_total=None):
+	"""Save a DRAFT Purchase Invoice for a supplier's bill, built from submitted receipts. Never submits.
+
+	`purchase_receipts`: receipt names the bill covers (default: every submitted, not fully billed receipt
+	for the supplier). `lines`: optional bill lines [{part_no|item_code|barcode, qty, rate}] whose ex-GST
+	rates replace the receipt rates. `invoice_total`: the bill's GST-inclusive total, checked against
+	the draft. Submitting the invoice (by a person) clears 21050 Goods Received Not Invoiced; the Xero
+	sync then sends it to Xero as a bill."""
+	frappe.has_permission("Purchase Invoice", "create", throw=True)
+	if not frappe.db.exists("Supplier", supplier):
+		frappe.throw(_("Supplier {0} not found.").format(supplier))
+	bill_no = str(bill_no).strip()
+	dupe = frappe.db.get_value("Purchase Invoice", {"supplier": supplier, "bill_no": bill_no, "docstatus": ["<", 2]})
+	if dupe:
+		return {"purchase_invoice": dupe, "report": {"duplicate": True}}
+
+	if isinstance(purchase_receipts, str):
+		purchase_receipts = json.loads(purchase_receipts) if purchase_receipts.startswith("[") else [purchase_receipts]
+	if not purchase_receipts:
+		purchase_receipts = frappe.get_all("Purchase Receipt", filters={"supplier": supplier, "docstatus": 1,
+			"status": ["in", ["To Bill", "Partly Billed"]]}, order_by="posting_date, name", pluck="name")
+	report = {"duplicate": False, "receipts": purchase_receipts, "rate_changes": [], "unmatched": [], "total_difference": None}
+	if not purchase_receipts:
+		report["unmatched"].append("No submitted receipts waiting for a bill from this supplier")
+		return {"purchase_invoice": None, "report": report}
+
+	from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
+
+	pi = None
+	for pr in purchase_receipts:
+		pi = make_purchase_invoice(pr, pi)
+	pi.bill_no = bill_no[:140]
+	pi.bill_date = bill_date or nowdate()
+	pi.posting_date = nowdate()
+
+	# Buying Settings "Maintain Same Rate Throughout Purchase Cycle" (on by default) rejects a bill rate
+	# that differs from the PO/receipt, so then differences are only reported for a person to resolve.
+	can_reprice = not frappe.db.get_single_value("Buying Settings", "maintain_same_rate")
+	report["rates_updated"] = can_reprice
+	for line in _lines(lines):
+		code = _resolve_item(supplier, line)
+		rows = [r for r in pi.items if r.item_code == code] if code else []
+		if not rows:
+			report["unmatched"].append(line.get("part_no") or line.get("item_code") or line.get("description"))
+			continue
+		if line.get("rate") not in (None, ""):
+			for r in rows:
+				if abs(flt(r.rate) - flt(line.rate)) > 0.005:
+					report["rate_changes"].append({"item_code": code, "receipt_rate": flt(r.rate), "bill_rate": flt(line.rate)})
+					if can_reprice:
+						r.rate = flt(line.rate)
+	pi.run_method("set_missing_values")
+	pi.run_method("calculate_taxes_and_totals")
+	if invoice_total not in (None, ""):
+		diff = round(flt(invoice_total) - flt(pi.grand_total), 2)
+		report["total_difference"] = diff
+	notes = []
+	if report["rate_changes"]:
+		notes.append("Bill rates differ from receipt: " + "; ".join(json.dumps(x) for x in report["rate_changes"]))
+	if report["unmatched"]:
+		notes.append("Bill lines not on the receipts: " + "; ".join(map(str, report["unmatched"])))
+	if report["total_difference"]:
+		notes.append(f"Bill total differs from draft by {report['total_difference']}")
+	if notes:
+		pi.remarks = "Drafted by receiving agent. CHECK BEFORE SUBMIT.\n" + "\n".join(notes)
+	pi.insert()
+	return {"purchase_invoice": pi.name, "report": report}
