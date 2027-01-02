@@ -22,5 +22,6 @@ doc_events = {
 	},
 }
 after_install = "revelry_workshop.install.after_install"
+after_migrate = ["revelry_workshop.agent_role.ensure_agent_role"]
 
 jinja = {"methods": ["revelry_workshop.revelry_workshop.printing.job_qr"]}
